@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from openpyxl import Workbook
+from period_export import build_period_report, export_bounds
 from openpyxl.chart import BarChart, LineChart, Reference
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
@@ -26,6 +27,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 
 from aiogram.types import (
+    BufferedInputFile,
     Message,
     CallbackQuery,
     BotCommand,
@@ -1031,8 +1033,10 @@ async def results_button(message: Message, state: FSMContext):
     await show_statistics_menu(message)
 
 
+@dp.message(Command("export"))
 @dp.message(F.text == "📁 Экспорт Excel")
-async def export_button(message: Message):
+async def export_button(message: Message, state: FSMContext):
+    await state.clear()
     await export_handler(message)
 
 
@@ -3313,8 +3317,11 @@ async def publish_test_notification(callback: CallbackQuery):
 
 # =========================
 
-@dp.message(Command("export"))
-@dp.message(F.text == "📁 Экспорт Excel")
+class ExportStates(StatesGroup):
+    start = State()
+    end = State()
+
+
 async def export_handler(message: Message):
 
     if not await can_view_reports(message.from_user.id):
@@ -3327,10 +3334,13 @@ async def export_handler(message: Message):
     kb.button(text="📅 Сегодня", callback_data="export_date:today")
     kb.button(text="↩️ Вчера", callback_data="export_date:yesterday")
     kb.button(text="🗓 Доступные дни", callback_data="export_available_days")
+    kb.button(text="📅 Последние 7 дней", callback_data="export_range:week")
+    kb.button(text="📆 Текущий месяц", callback_data="export_range:month")
+    kb.button(text="🗓 Выбрать период", callback_data="export_range:custom")
     kb.adjust(1)
 
     await message.answer(
-        "Выберите день для выгрузки Excel:",
+        "Выберите день или период для выгрузки Excel:",
         reply_markup=kb.as_markup(),
     )
 
@@ -3345,10 +3355,10 @@ async def handle_export_date(callback: CallbackQuery):
         return
 
     period = callback.data.split(":")[1]
-    export_date = date.today()
+    export_date = datetime.now(ASTANA_TIMEZONE).date()
 
     if period == "yesterday":
-        export_date = date.today() - timedelta(days=1)
+        export_date -= timedelta(days=1)
 
     await callback.answer()
     await callback.message.delete()
@@ -3425,6 +3435,77 @@ async def handle_export_test(callback: CallbackQuery):
     await callback.message.delete()
 
     await export_test_results(callback.message, test_id)
+
+
+@dp.callback_query(F.data.in_({"export_range:week", "export_range:month", "export_range:custom"}))
+async def handle_export_range(callback: CallbackQuery, state: FSMContext):
+    if not await can_view_reports(callback.from_user.id):
+        await callback.answer("У вас нет доступа", show_alert=True)
+        return
+    await callback.answer()
+    await state.clear()
+    preset = callback.data.split(":", 1)[1]
+    if preset == "custom":
+        await state.set_state(ExportStates.start)
+        await callback.message.answer("Введите начальную дату периода (ДД.ММ.ГГГГ):")
+        return
+    start, end = export_bounds(preset, datetime.now(ASTANA_TIMEZONE).date())
+    await export_range_results(callback.message, start, end)
+
+
+@dp.message(ExportStates.start)
+@dp.message(ExportStates.end)
+async def handle_export_range_input(message: Message, state: FSMContext):
+    if not await can_view_reports(message.from_user.id):
+        await state.clear()
+        await message.answer("⛔ У вас нет доступа")
+        return
+    day = parse_stats_date(message.text or "")
+    if day is None:
+        await message.answer("Не удалось распознать дату. Введите её в формате ДД.ММ.ГГГГ.")
+        return
+    if await state.get_state() == ExportStates.start.state:
+        await state.update_data(export_start=day.isoformat())
+        await state.set_state(ExportStates.end)
+        await message.answer("Введите конечную дату включительно (ДД.ММ.ГГГГ):")
+        return
+    start = date.fromisoformat((await state.get_data())["export_start"])
+    if day < start:
+        await message.answer("Конечная дата раньше начальной. Введите конечную дату ещё раз.")
+        return
+    await state.clear()
+    await export_range_results(message, start, day)
+
+
+async def export_range_results(message: Message, start: date, end: date):
+    async with async_session() as session:
+        result = await session.execute(
+            select(TestSession.id, Test.test_date, User.city, User.full_name,
+                   TestSession.test_type, TestSession.attempts, TestAttempt.attempt_number,
+                   Question.question_order, Answer.answer, Answer.correct_answer_at_time,
+                   Answer.is_correct)
+            .select_from(TestSession)
+            .join(Test, Test.id == TestSession.test_id)
+            .join(User, User.id == TestSession.user_id)
+            .outerjoin(TestAttempt, TestAttempt.session_id == TestSession.id)
+            .outerjoin(Answer, Answer.attempt_id == TestAttempt.id)
+            .outerjoin(Question, Question.id == Answer.question_id)
+            .where(Test.test_date.between(start, end), TestSession.completed.is_(True),
+                   User.is_whitelisted.is_(True))
+            .order_by(Test.test_date, User.city, User.full_name, User.id,
+                      TestSession.test_type, TestAttempt.attempt_number, Question.question_order)
+        )
+        rows = [(sid, day, city, name, get_test_type_name(kind), *rest)
+                for sid, day, city, name, kind, *rest in result]
+    period = f"{start:%d.%m.%Y} — {end:%d.%m.%Y}"
+    if not rows:
+        await message.answer(f"Нет завершённых тестов для выгрузки за {period}.")
+        return
+    content = await asyncio.to_thread(build_period_report, rows, start, end)
+    await message.answer_document(
+        BufferedInputFile(content, filename=f"results_{start:%Y-%m-%d}_{end:%Y-%m-%d}.xlsx"),
+        caption=f"📊 Результаты за {period}",
+    )
 
 
 async def export_test_results(message: Message, test_id: int):
