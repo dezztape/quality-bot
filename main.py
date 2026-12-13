@@ -3480,7 +3480,7 @@ async def handle_export_range_input(message: Message, state: FSMContext):
 async def export_range_results(message: Message, start: date, end: date):
     async with async_session() as session:
         result = await session.execute(
-            select(TestSession.id, Test.test_date, User.city, User.full_name,
+            select(TestSession.id, User.id, Test.test_date, User.city, User.full_name,
                    TestSession.test_type, TestSession.attempts, TestAttempt.attempt_number,
                    Question.question_order, Answer.answer, Answer.correct_answer_at_time,
                    Answer.is_correct)
@@ -3495,8 +3495,8 @@ async def export_range_results(message: Message, start: date, end: date):
             .order_by(Test.test_date, User.city, User.full_name, User.id,
                       TestSession.test_type, TestAttempt.attempt_number, Question.question_order)
         )
-        rows = [(sid, day, city, name, get_test_type_name(kind), *rest)
-                for sid, day, city, name, kind, *rest in result]
+        rows = [(sid, uid, day, city, name, get_test_type_name(kind), *rest)
+                for sid, uid, day, city, name, kind, *rest in result]
     period = f"{start:%d.%m.%Y} — {end:%d.%m.%Y}"
     if not rows:
         await message.answer(f"Нет завершённых тестов для выгрузки за {period}.")
