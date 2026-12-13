@@ -10,6 +10,9 @@ from typing import Any, Awaitable, Callable
 
 from openpyxl import Workbook
 from period_export import build_period_report, export_bounds
+from quality_metrics import KINDS, Metrics, Thresholds, change, pct, previous_range
+from quality_text import report_lines
+from quality_book import build_quality_book
 from openpyxl.chart import BarChart, LineChart, Reference
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
@@ -171,6 +174,8 @@ else:
 DB_SCHEMA = "quality_bot"
 INIT_SCHEMA_SQL = Path(__file__).resolve().parent / "db" / "init_schema.sql"
 ASTANA_TIMEZONE = timezone(timedelta(hours=5))
+QUALITY_ZONES = Thresholds(float(os.getenv("QUALITY_YELLOW", "80")),
+                           float(os.getenv("QUALITY_GREEN", "90")))
 
 # Преобразуем DATABASE_URL для asyncpg если нужно
 # Railway отправляет postgresql://, нам нужен postgresql+asyncpg://
@@ -2482,12 +2487,10 @@ async def handle_stats_type(callback: CallbackQuery):
         )
         return
 
-    test_type = callback.data.split(":")[1]
-    
+    # Old messages may still contain the retired type selector.
     await callback.answer()
     await callback.message.delete()
-    
-    await show_statistics(callback.message, test_type)
+    await show_statistics_menu(callback.message)
 
 
 @dp.message(Command("results"))
@@ -2509,6 +2512,7 @@ async def show_statistics_menu(message: Message):
     kb.button(text="🗓 Выбрать день", callback_data="stats_custom_date")
     kb.button(text="📆 Выбрать период", callback_data="stats_custom_period")
     kb.button(text="📌 Текущий месяц", callback_data="stats_range:month")
+    kb.button(text="📆 Последние 7 дней", callback_data="stats_range:week")
     kb.button(text="🌐 Все дни", callback_data="stats_range:all")
     kb.adjust(1)
 
@@ -2655,140 +2659,28 @@ async def handle_stats_employee(callback: CallbackQuery):
     await callback.answer()
     await callback.message.delete()
 
-    today = date.today()
-    month_start = today.replace(day=1)
-    daily_stats = defaultdict(
-        lambda: {
-            "total": 0,
-            "correct": 0,
-            "attempts": 0,
-            "types": defaultdict(
-                lambda: {
-                    "total": 0,
-                    "correct": 0,
-                    "attempts": 0,
-                }
-            ),
-        }
-    )
-
-    async with async_session() as session:
-        employee_result = await session.execute(
-            select(User).where(User.id == employee_id)
-        )
-        employee = employee_result.scalar_one_or_none()
-        if not employee:
-            await callback.message.answer("❌ Сотрудник не найден")
-            return
-
-        sessions_result = await session.execute(
-            select(TestSession, Test)
-            .join(Test, Test.id == TestSession.test_id)
-            .where(TestSession.user_id == employee_id)
-            .where(Test.test_date >= month_start)
-            .where(Test.test_date <= today)
-        )
-
-        for test_session, test in sessions_result.all():
-            day_stats = daily_stats[test.test_date]
-            day_stats["attempts"] += test_session.attempts or 1
-            type_stats = day_stats["types"][test_session.test_type]
-            type_stats["attempts"] += test_session.attempts or 1
-
-            attempts_result = await session.execute(
-                select(TestAttempt)
-                .where(TestAttempt.session_id == test_session.id)
-            )
-            attempts = attempts_result.scalars().all()
-
-            for attempt in attempts:
-                answers_result = await session.execute(
-                    select(Answer).where(Answer.attempt_id == attempt.id)
-                )
-                answers = answers_result.scalars().all()
-                day_stats["total"] += len(answers)
-                day_stats["correct"] += sum(
-                    int(answer.is_correct) for answer in answers
-                )
-                type_stats["total"] += len(answers)
-                type_stats["correct"] += sum(
-                    int(answer.is_correct) for answer in answers
-                )
-
-    employee_name = escape(employee.full_name or "Без имени")
-    employee_city = escape(employee.city or "Без города")
-    text = (
-        f"📊 <b>{employee_name}</b>\n"
-        f"🏙 {employee_city}\n"
-        f"📅 Статистика за {today.strftime('%m.%Y')}\n"
-        f"{'=' * 38}\n\n"
-    )
-
-    active_days = []
-    current_day = month_start
-    while current_day <= today:
-        stats = daily_stats.get(current_day)
-        if stats and stats["total"]:
-            accuracy = stats["correct"] / stats["total"] * 100
-            errors = stats["total"] - stats["correct"]
-            text += f"📌 {current_day.strftime('%d.%m.%Y')}\n"
-            text += (
-                f"   Итого: точность {accuracy:.0f}%, "
-                f"ошибок {errors}, попыток {stats['attempts']}\n"
-            )
-            for test_type, type_label, type_icon in (
-                ("control", "Контроль", "📋"),
-                ("experience", "Опыт", "🧪"),
-            ):
-                type_stats = stats["types"].get(test_type)
-                if not type_stats or not type_stats["total"]:
-                    continue
-
-                type_accuracy = (
-                    type_stats["correct"] / type_stats["total"] * 100
-                )
-                type_errors = type_stats["total"] - type_stats["correct"]
-                text += (
-                    f"   {type_icon} {type_label}: точность {type_accuracy:.0f}%, "
-                    f"ошибок {type_errors}, "
-                    f"попыток {type_stats['attempts']}\n"
-                )
-            active_days.append((current_day, accuracy, errors, stats["attempts"]))
-        else:
-            text += f"📌 {current_day.strftime('%d.%m.%Y')}: нет прохождения\n"
-        current_day += timedelta(days=1)
-
-    if active_days:
-        first_day = active_days[0]
-        last_day = active_days[-1]
-        accuracy_delta = last_day[1] - first_day[1]
-        errors_delta = last_day[2] - first_day[2]
-        attempts_delta = last_day[3] - first_day[3]
-        trend = "📈 Есть прогресс" if accuracy_delta > 0 else (
-            "📉 Точность снизилась" if accuracy_delta < 0 else "➡️ Точность без изменений"
-        )
-        text += (
-            f"\n<b>Динамика обучения</b>\n"
-            f"{trend}\n"
-            f"Точность: {accuracy_delta:+.0f} п.п.\n"
-            f"Ошибки: {errors_delta:+d}\n"
-            f"Попытки: {attempts_delta:+d}\n"
-        )
-    else:
-        text += "\nЗа текущий месяц сотрудник тесты не проходил."
-
-    chunks = []
-    current_chunk = ""
-    for line in text.splitlines(keepends=True):
-        if current_chunk and len(current_chunk) + len(line) > 3900:
-            chunks.append(current_chunk)
-            current_chunk = ""
-        current_chunk += line
-    if current_chunk:
-        chunks.append(current_chunk)
-
-    for chunk in chunks:
-        await callback.message.answer(chunk)
+    today = datetime.now(ASTANA_TIMEZONE).date()
+    start = today.replace(day=1)
+    data = await read_quality_report(start, today, employee_id=employee_id)
+    if not data or employee_id not in data[2].people:
+        await callback.message.answer("Нет данных сотрудника за этот месяц.")
+        return
+    _, _, current, old = data
+    name, city = current.people[employee_id]
+    lines = [f"👤 {name} · {city} · {today:%m.%Y}", "Точность первой попытки по дням"]
+    for offset in range(today.day):
+        day = start + timedelta(days=offset)
+        parts = []
+        for kind, label in KINDS.items():
+            a = current.score("day", day, kind)
+            both = current.score("day", day, kind, "both")
+            if (day, kind) in current.sessions.get(employee_id, {}):
+                parts.append(f"{label}: {QUALITY_ZONES.zone(a.rate)} {pct(a.rate)} · ошибок {both.errors} · попыток {both.attempts}")
+        lines.append(f"{day:%d.%m}: " + ("; ".join(parts) or "Не проходил"))
+    lines.append("К предыдущему периоду той же длины (первая попытка):")
+    for kind, label in KINDS.items():
+        lines.append(f"{label}: {change(current.score(kind=kind).rate, old.score(kind=kind).rate)}")
+    await send_quality_lines(callback.message, lines)
 
 
 def parse_stats_date(value: str) -> date | None:
@@ -2805,11 +2697,101 @@ async def show_statistics_for_range(
     start_date: date,
     end_date: date,
 ):
-    await show_statistics(
-        message,
-        start_date=start_date,
-        end_date=end_date,
-    )
+    await send_quality_report(message, start_date, end_date, "overview")
+
+
+QUALITY_VIEWS = {
+    "overview": "📊 Общая статистика", "cities": "🏙 По городам",
+    "people": "👥 По сотрудникам", "trend": "📈 Динамика за период",
+    "errors": "🔎 Анализ ошибок", "attempts": "🔁 Первая и повторные",
+    "book": "📁 Таблицы и графики",
+}
+
+
+async def read_quality_report(start, end, employee_id=None):
+    async with async_session() as session:
+        if start == date.min and end == date.max:
+            start, end = (await session.execute(
+                select(func.min(Test.test_date), func.max(Test.test_date))
+            )).one()
+            if not start:
+                return None
+        prior = previous_range(start, end)
+        since = prior[0] if prior else start
+        eligible = [User.is_whitelisted.is_(True), User.telegram_id.not_in(ADMIN_IDS + STATISTICIAN_IDS)]
+        if employee_id is not None:
+            eligible.append(User.id == employee_id)
+        people = {uid: (name or "Без имени", city or "Без города") for uid, name, city in
+                  await session.execute(select(User.id, User.full_name, User.city)
+                                        .where(*eligible).order_by(User.city, User.full_name, User.id))}
+        required = (await session.execute(select(Test.test_date, Question.test_type)
+                    .join(Question, Question.test_id == Test.id)
+                    .where(Test.test_date.between(since, end)).distinct())).all()
+        rows = (await session.execute(
+            select(Test.test_date, User.id, TestSession.test_type, TestSession.completed,
+                   TestSession.started_at, TestSession.completed_at, TestAttempt.attempt_number,
+                   TestAttempt.completed_at, Question.id, Question.question_order, Question.image_file_id,
+                   Answer.is_correct)
+            .select_from(TestSession).join(Test, Test.id == TestSession.test_id)
+            .join(User, User.id == TestSession.user_id)
+            .outerjoin(TestAttempt, TestAttempt.session_id == TestSession.id)
+            .outerjoin(Answer, Answer.attempt_id == TestAttempt.id)
+            .outerjoin(Question, Question.id == Answer.question_id)
+            .where(Test.test_date.between(since, end), *eligible)
+        )).all()
+    if not any(d >= start for d, _ in required) and not any(r[0] >= start for r in rows):
+        return None
+    def collect(current):
+        return Metrics(people, (r for r in required if (r[0] >= start) == current),
+                       (r for r in rows if r[1] in people and (r[0] >= start) == current))
+    return start, end, collect(True), collect(False)
+
+
+async def send_quality_report(message, start, end, view):
+    data = await read_quality_report(start, end)
+    if data is None:
+        await message.answer("За выбранный период нет тестов с заданиями.")
+        return
+    start, end, current, prior = data
+    if view == "book":
+        content = await asyncio.to_thread(build_quality_book, current, prior, QUALITY_ZONES, start, end)
+        await message.answer_document(BufferedInputFile(content, filename=f"quality_{start}_{end}.xlsx"))
+        return
+    kb = InlineKeyboardBuilder()
+    for key, title in QUALITY_VIEWS.items():
+        kb.button(text=title, callback_data=f"qc:{key}:{start.isoformat()}:{end.isoformat()}")
+    kb.adjust(2)
+    await send_quality_lines(message, report_lines(current, prior, QUALITY_ZONES, start, end, view, to_astana_time), kb.as_markup())
+
+
+async def send_quality_lines(message, lines, markup=None):
+    chunk = ""
+    for line in lines:
+        if chunk and len(chunk) + len(line) >= 3500:
+            await message.answer(chunk.rstrip(), parse_mode=None)
+            chunk = ""
+        while len(line) > 3500:
+            await message.answer(line[:3500], parse_mode=None)
+            line = line[3500:]
+        chunk += line + "\n"
+    await message.answer(chunk.strip() or "Разделы отчёта:", parse_mode=None, reply_markup=markup)
+
+
+@dp.callback_query(F.data.startswith("qc:"))
+async def quality_view(callback: CallbackQuery):
+    if not await can_view_reports(callback.from_user.id):
+        await callback.answer("У вас нет доступа", show_alert=True)
+        return
+    try:
+        _, view, lo, hi = callback.data.split(":")
+        start, end = date.fromisoformat(lo), date.fromisoformat(hi)
+        if view not in QUALITY_VIEWS or start > end:
+            raise ValueError
+    except ValueError:
+        await callback.answer("Неверный период", show_alert=True)
+        return
+    await callback.answer()
+    await send_quality_report(callback.message, start, end, view)
 
 
 @dp.callback_query(F.data.startswith("stats_range:"))
@@ -2825,7 +2807,7 @@ async def handle_stats_range(callback: CallbackQuery):
     await callback.message.delete()
 
     period = callback.data.split(":", 1)[1]
-    today = date.today()
+    today = datetime.now(ASTANA_TIMEZONE).date()
     if period == "today":
         start_date = end_date = today
     elif period == "yesterday":
@@ -2833,6 +2815,8 @@ async def handle_stats_range(callback: CallbackQuery):
     elif period == "month":
         start_date = today.replace(day=1)
         end_date = today
+    elif period == "week":
+        start_date, end_date = export_bounds("week", today)
     else:
         start_date = date.min
         end_date = date.max
@@ -2856,6 +2840,9 @@ async def handle_stats_custom_date(callback: CallbackQuery, state: FSMContext):
 
 @dp.message(StatisticsStates.waiting_date)
 async def handle_stats_date_input(message: Message, state: FSMContext):
+    if not await can_view_reports(message.from_user.id):
+        await state.clear()
+        return
     selected_date = parse_stats_date(message.text or "")
     if not selected_date:
         await message.answer("Не удалось распознать дату. Используйте формат ДД.ММ.ГГГГ.")
@@ -2893,6 +2880,9 @@ async def handle_stats_period_start(message: Message, state: FSMContext):
 
 @dp.message(StatisticsStates.waiting_period_end)
 async def handle_stats_period_end(message: Message, state: FSMContext):
+    if not await can_view_reports(message.from_user.id):
+        await state.clear()
+        return
     end_date = parse_stats_date(message.text or "")
     data = await state.get_data()
     start_value = data.get("stats_start_date")
@@ -2963,219 +2953,14 @@ async def handle_stats_test(callback: CallbackQuery):
     await callback.answer()
     await callback.message.delete()
 
-    await show_statistics(callback.message, test_id=test_id)
-
-
-async def show_statistics(
-    message: Message,
-    test_type: str | None = None,
-    test_id: int | None = None,
-    start_date: date | None = None,
-    end_date: date | None = None,
-):
-
     async with async_session() as session:
-        if test_id is not None:
-            tests_result = await session.execute(
-                select(Test).where(Test.id == test_id)
-            )
-        else:
-            if start_date is None:
-                start_date = date.today()
-            if end_date is None:
-                end_date = start_date
-            tests_result = await session.execute(
-                select(Test)
-                .where(Test.test_date >= start_date)
-                .where(Test.test_date <= end_date)
-                .order_by(Test.test_date)
-            )
+        day = await session.scalar(select(Test.test_date).where(Test.id == test_id))
+    if day:
+        await show_statistics_for_range(callback.message, day, day)
+    else:
+        await callback.message.answer("Тест не найден.")
 
-        tests = tests_result.scalars().all()
-        if not tests:
-            await message.answer(
-                "❌ За выбранный период тестов нет"
-            )
-            return
 
-        test_ids = [item.id for item in tests]
-        show_test_times = (
-            test_id is not None
-            or (start_date is not None and end_date is not None and start_date == end_date)
-        )
-        excluded_stats_ids = set(ADMIN_IDS + STATISTICIAN_IDS)
-
-        # Получаем сотрудников без админов и роли просмотра статистики
-        users_result = await session.execute(
-            select(User)
-            .where(User.is_whitelisted == True)
-            .order_by(User.full_name)
-        )
-        all_users = [
-            user
-            for user in users_result.scalars().all()
-            if user.telegram_id not in excluded_stats_ids
-        ]
-
-        if not all_users:
-            await message.answer(
-                "❌ Сотрудников не найдено"
-            )
-            return
-
-        test_types = (
-            [(test_type, "Контроль" if test_type == "control" else "Опыт")]
-            if test_type
-            else [
-                ("control", "Контроль"),
-                ("experience", "Опыт"),
-            ]
-        )
-
-        user_stats = {
-            user.id: {
-                "user": user,
-                "types": {
-                    current_type: {
-                        "total_questions": 0,
-                        "correct_answers": 0,
-                        "attempts": 0,
-                        "completed_tests": 0,
-                        "started_at": None,
-                        "completed_at": None,
-                        "status": "❌ Не начат",
-                    }
-                    for current_type, _ in test_types
-                },
-            }
-            for user in all_users
-        }
-
-        for current_type, _ in test_types:
-            sessions_result = await session.execute(
-                select(TestSession, Test)
-                .join(Test, Test.id == TestSession.test_id)
-                .where(TestSession.test_id.in_(test_ids))
-                .where(TestSession.test_type == current_type)
-            )
-            test_sessions = sessions_result.all()
-
-            for ts, current_test in test_sessions:
-                if ts.user_id not in user_stats:
-                    continue
-
-                stats = user_stats[ts.user_id]["types"][current_type]
-                stats["status"] = "✅ Завершен" if ts.completed else "⏳ В процессе"
-                stats["attempts"] += ts.attempts or 1
-                if ts.completed:
-                    stats["completed_tests"] += 1
-                if show_test_times:
-                    if stats["started_at"] is None or ts.started_at < stats["started_at"]:
-                        stats["started_at"] = ts.started_at
-                    if ts.completed_at and (
-                        stats["completed_at"] is None
-                        or ts.completed_at > stats["completed_at"]
-                    ):
-                        stats["completed_at"] = ts.completed_at
-
-                # Для ошибок учитываем ответы всех попыток, а не только
-                # последней успешной. Иначе 6 попыток с ошибками в первых
-                # пяти выглядели бы как «6 попыток, 0 ошибок».
-                attempt_query = select(TestAttempt).where(
-                    TestAttempt.session_id == ts.id,
-                )
-                attempt_result = await session.execute(
-                    attempt_query.order_by(TestAttempt.attempt_number)
-                )
-                attempts = attempt_result.scalars().all()
-
-                for attempt in attempts:
-                    answers_result = await session.execute(
-                        select(Answer, Question)
-                        .join(Question, Question.id == Answer.question_id)
-                        .where(Answer.attempt_id == attempt.id)
-                        .where(Question.test_id == current_test.id)
-                        .where(Question.test_type == current_type)
-                    )
-                    answers_data = answers_result.all()
-
-                    for answer, question in answers_data:
-                        stats["total_questions"] += 1
-                        if answer.is_correct:
-                            stats["correct_answers"] += 1
-
-        selected_label = (
-            format_russian_date(tests[0].test_date)
-            if len(tests) == 1
-            else f"{format_russian_date(tests[0].test_date)} — {format_russian_date(tests[-1].test_date)}"
-        )
-        text = "📊 Статистика\n" if test_type is None else f"📊 Статистика - {test_types[0][1]}\n"
-        text += f"Период: {selected_label}\n"
-        text += "=" * 40 + "\n\n"
-
-        users_by_city = defaultdict(list)
-        for user_data in user_stats.values():
-            users_by_city[user_data["user"].city or "Без города"].append(user_data)
-
-        for city in sorted(users_by_city):
-            text += f"🏙 <b>{escape(city)}</b>\n"
-            for user_data in sorted(users_by_city[city], key=lambda item: item["user"].full_name):
-                user = user_data["user"]
-                text += f"   👤 {escape(user.full_name)}\n"
-
-                for current_type, type_name in test_types:
-                    stats = user_data["types"][current_type]
-                    total = stats["total_questions"]
-                    correct = stats["correct_answers"]
-                    errors = total - correct
-                    percent = (correct / total * 100) if total > 0 else 0
-                    type_icon = "📋" if current_type == "control" else "🧪"
-
-                    if show_test_times:
-                        text += f"      {type_icon} <b>{type_name}</b>\n"
-                        if stats["started_at"]:
-                            started_at = to_astana_time(stats["started_at"])
-                            completed_at = to_astana_time(stats["completed_at"])
-                            started_label = started_at.strftime("%H:%M")
-                            completed_label = (
-                                completed_at.strftime("%H:%M")
-                                if completed_at else "не завершён"
-                            )
-                            text += (
-                                f"      🕘 {started_label}–{completed_label} · "
-                                f"{format_duration(stats['started_at'], stats['completed_at'])}\n"
-                            )
-                        text += f"      ✅ Точность: {percent:.0f}%\n"
-                        text += (
-                            f"      ❌ Ошибки: {errors} · "
-                            f"🔄 Попытки: {stats['attempts']}\n"
-                        )
-                    else:
-                        text += (
-                            f"      {type_icon} <b>{type_name}</b>: "
-                            f"точность {percent:.0f}%, ошибок {errors}, "
-                            f"попыток {stats['attempts']}\n"
-                        )
-                    if not show_test_times:
-                        text += f"      Завершено тестов: {stats['completed_tests']}\n"
-                        text += f"      {stats['status']}\n"
-
-            text += "-" * 40 + "\n"
-
-        # Telegram ограничивает сообщение 4096 символами. Разбиваем по строкам,
-        # чтобы не обрезать HTML-тег <b> посередине и не получать Bad Request.
-        chunks = []
-        current_chunk = ""
-        for line in text.splitlines(keepends=True):
-            if current_chunk and len(current_chunk) + len(line) > 3900:
-                chunks.append(current_chunk)
-                current_chunk = ""
-            current_chunk += line
-        if current_chunk:
-            chunks.append(current_chunk)
-
-        for chunk in chunks:
-            await message.answer(chunk)
 
 
 
